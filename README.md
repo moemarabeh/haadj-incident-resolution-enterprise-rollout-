@@ -168,7 +168,7 @@ Before running the rollout script, the following steps are mandatory:
 When only IP addresses are known (e.g. branch devices), retrieve hostnames via WMI — more reliable than DNS since it queries the OS directly regardless of stale DNS records:
 
 ```powershell
-$ips = @("192.1.5.2","192.1.5.3","192.1.5.10")
+$ips = @("<branch-IP-1>","<branch-IP-2>","<branch-IP-3>")
 $ips | ForEach-Object {
     try {
         $name = (Get-WmiObject -ComputerName $_ -Class Win32_ComputerSystem -ErrorAction Stop).Name
@@ -316,7 +316,7 @@ diagnose debug enable
 func=fw_forward_handler line=839 msg="Denied by forward policy check (policy 0)"
 ```
 
-Traffic from HQ DC (`NIC_SRV` interface) was routed correctly toward branch via `VPN2` tunnel, but no firewall policy permitted the forward. The branch FortiGate already had a policy allowing HQ → branch (`From HUB to LAN`, `service=ALL`) — the block was entirely on the HQ side.
+Traffic from HQ DC (`<internal-LAN-interface>` interface) was routed correctly toward branch via `<VPN-tunnel-interface>` tunnel, but no firewall policy permitted the forward. The branch FortiGate already had a policy allowing HQ → branch (`From HUB to LAN`, `service=ALL`) — the block was entirely on the HQ side.
 
 **Fix — Add policy on HQ FortiGate:**
 
@@ -324,10 +324,10 @@ First create address objects and service:
 ```
 config firewall address
     edit "DC1-HQ"
-        set subnet 172.16.2.140 255.255.255.255
+        set subnet <DC1-IP> 255.255.255.255
     next
     edit "DC2-HQ"
-        set subnet 172.16.2.248 255.255.255.255
+        set subnet <DC2-IP> 255.255.255.255
     next
 end
 
@@ -349,10 +349,10 @@ Then create the policy:
 config firewall policy
     edit 0
         set name "HQ-DCs-to-Branch-WinRM"
-        set srcintf "NIC_SRV"
-        set dstintf "VPN2"
+        set srcintf "<internal-LAN-interface>"
+        set dstintf "<VPN-tunnel-interface>"
         set srcaddr "HQ-DCs"
-        set dstaddr "192.1.5.0/24"
+        set dstaddr "<branch-subnet>/24"
         set action accept
         set schedule "always"
         set service "WinRM"
