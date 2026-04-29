@@ -159,9 +159,96 @@ With the root cause fixed, a scripted rollout was designed to:
 - **Rename + HAADJ in a single reboot** — Rename-Computer, dsregcmd /leave, and a 10-minute user warning, all executed remotely via `Invoke-Command`
 - **Delta sync timing** — AAD Connect delta sync is run immediately after the rollout script, within the 10-minute countdown window, so Entra has the device record ready when machines reboot
 
+### Pre-Rollout Workflow (Per Wave)
+
+Before running the rollout script, the following steps are mandatory:
+
+**Step 0 — Resolve device names from IPs**
+
+When only IP addresses are known (e.g. branch devices), retrieve hostnames via WMI — more reliable than DNS since it queries the OS directly regardless of stale DNS records:
+
+```powershell
+$ips = @("192.1.5.2","192.1.5.3","192.1.5.10")
+$ips | ForEach-Object {
+    try {
+        $name = (Get-WmiObject -ComputerName $_ -Class Win32_ComputerSystem -ErrorAction Stop).Name
+        Write-Host "$_ --> $name"
+    } catch {
+        Write-Host "$_ --> UNREACHABLE" -ForegroundColor Red
+    }
+}
+```
+
+**Step 1 — Prepare machines.csv**
+
+Fill `CurrentName` (FQDN) and `NewName` for all machines in this wave. NewName must be ≤15 characters.
+
+**Step 2 — Move machines to Temp-HAADJ OU, then run pre-check script**
+
+After moving machines to `OU=Temp-HAADJ` and allowing GPO to apply (`gpupdate /force` on each device or via `Invoke-GPUpdate`), run the pre-check script against all machines in the wave:
+
+```powershell
+$computers = @("PC1.nic-pal.com","PC2.nic-pal.com")
+
+foreach ($pc in $computers) {
+    Write-Host "`n=== $pc ===" -ForegroundColor Cyan
+
+    # DNS vs actual IP — detects stale DNS records
+    try {
+        $dnsIP    = (Resolve-DnsName $pc -ErrorAction Stop | Where-Object { $_.Type -eq "A" }).IPAddress
+        $actualIP = (Get-WmiObject -ComputerName $pc -Class Win32_NetworkAdapterConfiguration |
+                     Where-Object { $_.IPAddress -and $_.DefaultIPGateway }).IPAddress[0]
+        $match    = if ($dnsIP -eq $actualIP) { "MATCH" } else { "MISMATCH" }
+        $color    = if ($dnsIP -eq $actualIP) { "Green" } else { "Red" }
+        Write-Host "DNS IP    : $dnsIP | Actual: $actualIP | $match" -ForegroundColor $color
+    } catch { Write-Host "DNS/IP check failed: $_" -ForegroundColor Red }
+
+    # Domain joined — must be YES for HAADJ to work
+    try {
+        $joined = (Get-WmiObject -ComputerName $pc -Class Win32_ComputerSystem).PartOfDomain
+        $color  = if ($joined) { "Green" } else { "Red" }
+        Write-Host "Domain    : $(if ($joined) {'YES'} else {'NO - not domain joined'})" -ForegroundColor $color
+    } catch { Write-Host "Domain check failed: $_" -ForegroundColor Red }
+
+    # Device type — confirms LP or PC suffix for NewName
+    try {
+        $cs   = Get-WmiObject -ComputerName $pc -Class Win32_ComputerSystem -ErrorAction Stop
+        $type = if ($cs.PCSystemType -eq 2) { "Laptop" } elseif ($cs.PCSystemType -eq 1) { "Desktop" } else { "Unknown" }
+        Write-Host "Model     : $($cs.Model) | Type: $type"
+    } catch { Write-Host "WMI failed: $_" -ForegroundColor Red }
+
+    # Port 5985
+    $tnc  = Test-NetConnection -ComputerName $pc -Port 5985 -WarningAction SilentlyContinue
+    $color = if ($tnc.TcpTestSucceeded) { "Green" } else { "Red" }
+    Write-Host "Port 5985 : $(if ($tnc.TcpTestSucceeded) {'OPEN'} else {'BLOCKED'})" -ForegroundColor $color
+
+    # WinRM
+    try {
+        Test-WSMan $pc -ErrorAction Stop | Out-Null
+        Write-Host "WinRM     : OK" -ForegroundColor Green
+    } catch {
+        Write-Host "WinRM     : FAILED - $($_.Exception.Message)" -ForegroundColor Red
+    }
+}
+```
+
+All checks must pass before running the rollout script. Fix any failures using the troubleshooting section below.
+
+**Step 3 — Run Delta Sync, then run rollout script**
+
+```powershell
+Start-ADSyncSyncCycle -PolicyType Delta
+# Wait 3-5 min, verify machines appear in Entra as Pending, then:
+.\HAADJ_Rollout.ps1
+```
+
+**Step 4 — Immediately run Delta Sync again after rollout script completes**
+
+Do this within the 10-minute reboot countdown — see rollout timing section.
+
 ### Key Technical Detail — FQDN Requirement
 
-`Invoke-Command` must use the machine's FQDN (e.g., `pc-name.nic-pal.com`), not the short NetBIOS name. Kerberos SPN resolution fails with short names, causing `WinRM` authentication to break even when the machine is reachable by ping.
+`Invoke-Command` must use the machine's FQDN (e.g., `pc-name.nic-pal.com`), not the short NetBIOS name. Kerberos SPN resolution fails with short names, causing WinRM authentication to break even when the machine is reachable by ping.
 
 ### Rollout Script (simplified)
 
@@ -181,6 +268,173 @@ foreach ($m in $machines) {
 
 ---
 
+## Rollout Phase — Issues Encountered & Fixes
+
+These issues were discovered during the live branch rollout and are documented here to prevent recurrence.
+
+---
+
+### Issue 1: WinRM Firewall Rule Not Applied via GPO
+
+**Symptom:** `Test-NetConnection <device> -Port 5985` fails even after GPO applied and confirmed in `gpresult /r`. WinRM service running, listener configured correctly (`Source="GPO"`), but port blocked.
+
+**Diagnosis:**
+```powershell
+# Remote check via WMI (port 135 — works before WinRM)
+Invoke-WmiMethod -ComputerName <device> -Class Win32_Process -Name Create `
+  -ArgumentList 'cmd /c netsh advfirewall firewall show rule name="Windows Remote Management (HTTP-In)" verbose > C:\winrm_rule.txt'
+Get-Content \\<device>\c$\winrm_rule.txt
+```
+
+**Finding:** Both WinRM firewall rules showed `Enabled: No` and `Rule source: Local Setting`. GPO was configuring the WinRM service and listener but not managing the firewall rules. The GPO did not contain a Windows Firewall inbound rule — only the Administrative Template settings.
+
+**Fix:** Add a predefined inbound firewall rule to the WinRM GPO:
+- `GPMC → WinRM GPO → Computer Config → Windows Settings → Security Settings → Windows Firewall with Advanced Security → Inbound Rules`
+- New Rule → Predefined → **Windows Remote Management** → enable HTTP-In rule
+- Profiles: Domain + Private (add Public if devices connect from public networks)
+
+After adding, rules show `Rule source: Group Policy` and `Enabled: Yes` on next GPO refresh.
+
+**Note:** GPO creates a new rule entry — it does not enable the existing local rules. Both can coexist.
+
+---
+
+### Issue 2: FortiGate Blocking WinRM Between HQ and Branch Sites
+
+**Symptom:** `Test-NetConnection <branch-device> -Port 5985` fails from HQ DC. Port 135 (WMI/RPC) is reachable, WMI queries work, but port 5985 is blocked. Telnet from branch FortiGate to device:5985 succeeds.
+
+**Diagnosis — FortiGate flow debug on HQ firewall:**
+```
+diagnose debug flow filter addr <branch-device-ip>
+diagnose debug flow filter port 5985
+diagnose debug flow trace start 20
+diagnose debug enable
+```
+
+**Finding:**
+```
+func=fw_forward_handler line=839 msg="Denied by forward policy check (policy 0)"
+```
+
+Traffic from HQ DC (`NIC_SRV` interface) was routed correctly toward branch via `VPN2` tunnel, but no firewall policy permitted the forward. The branch FortiGate already had a policy allowing HQ → branch (`From HUB to LAN`, `service=ALL`) — the block was entirely on the HQ side.
+
+**Fix — Add policy on HQ FortiGate:**
+
+First create address objects and service:
+```
+config firewall address
+    edit "DC1-HQ"
+        set subnet 172.16.2.140 255.255.255.255
+    next
+    edit "DC2-HQ"
+        set subnet 172.16.2.248 255.255.255.255
+    next
+end
+
+config firewall addrgrp
+    edit "HQ-DCs"
+        set member "DC1-HQ" "DC2-HQ"
+    next
+end
+
+config firewall service custom
+    edit "WinRM"
+        set tcp-portrange 5985 5986
+    next
+end
+```
+
+Then create the policy:
+```
+config firewall policy
+    edit 0
+        set name "HQ-DCs-to-Branch-WinRM"
+        set srcintf "NIC_SRV"
+        set dstintf "VPN2"
+        set srcaddr "HQ-DCs"
+        set dstaddr "192.1.5.0/24"
+        set action accept
+        set schedule "always"
+        set service "WinRM"
+        set logtraffic all
+    next
+end
+```
+
+**Security note:** Scope source to specific DC IPs (not entire HQ subnet) and service to TCP 5985/5986 only (not ALL). Traffic is encrypted inside the IPSec VPN tunnel so WinRM HTTP is acceptable.
+
+---
+
+### Issue 3: Stale DNS Records Causing Wrong IP Resolution
+
+**Symptom:** Pre-check script or `Test-NetConnection` targets wrong IP. Device unreachable or connecting to wrong machine. `Resolve-DnsName <hostname>` returns an IP that doesn't match the device's actual IP.
+
+**Cause:** Device received a new IP from DHCP but DNS record was not updated. Multiple stale records for the same hostname can also exist if the device had prior registrations.
+
+**Diagnosis:**
+```powershell
+Resolve-DnsName <hostname>        # shows DNS-registered IP
+# Compare against actual IP from WMI:
+(Get-WmiObject -ComputerName <actual-ip> -Class Win32_ComputerSystem).Name
+```
+
+**Fix:**
+
+On the device (run as admin):
+```cmd
+ipconfig /registerdns
+```
+This triggers dynamic DNS update — reflects on DC within 30 seconds to 2 minutes.
+
+If multiple stale records exist, delete them manually on the DC first:
+```powershell
+Remove-DnsServerResourceRecord -ZoneName "nic-pal.com" -RRType A -Name "<hostname>" -Force
+```
+Then re-run `ipconfig /registerdns` on the device.
+
+Flush DNS cache on the admin machine after:
+```powershell
+ipconfig /flushdns
+Resolve-DnsName <hostname>   # verify correct IP now
+```
+
+---
+
+### Issue 4: GPMC "Group Policy Update" (Right-Click OU) Has No Effect
+
+**Symptom:** Right-clicking an OU in GPMC and selecting "Group Policy Update..." completes without error but devices do not receive the GPO. Manually running `gpupdate /force` on each device works.
+
+**Cause:** GPMC's "Group Policy Update" uses **Remote Scheduled Tasks** via RPC — this is a different mechanism from WMI. It requires these inbound firewall rules on target devices:
+- `Remote Scheduled Tasks Management (RPC)`
+- `Remote Scheduled Tasks Management (RPC-EPMAP)`
+
+Even if WMI (port 135) is reachable, Task Scheduler remote management may be blocked separately.
+
+**Fix — Option 1:** Add the missing firewall rules to the WinRM GPO (same GPO, same method as the WinRM rule):
+- New Rule → Predefined → **Remote Scheduled Tasks Management** → enable both RPC rules
+
+**Fix — Option 2:** Use `Invoke-GPUpdate` via PowerShell instead — this uses WMI and works without the Task Scheduler rules:
+```powershell
+$computers = Get-ADComputer -SearchBase "OU=Temp-HAADJ,OU=Company Computers,DC=nic-pal,DC=com" -Filter *
+$computers | ForEach-Object {
+    Invoke-GPUpdate -Computer $_.Name -RandomDelayInMinutes 0 -Force
+}
+```
+
+---
+
+### Issue 5: FortiClient EDR Blocking WinRM on DC
+
+**Symptom:** `Test-WSMan <device>` returns `Code="6" — The handle is invalid` from one DC but works from another DC in the same domain.
+
+**Cause:** FortiClient EDR on the source DC was blocking PowerShell file operations required by the WSMan client stack. The FortiClient notification visible on the DC: `"File Delete blocked for process powershell.exe PID <n>"`. This prevents the WinRM session handle from being created, resulting in error code 6 (`ERROR_INVALID_HANDLE`).
+
+**Note:** This is a source-machine issue, not a target or network issue. The same `Test-WSMan` call from a DC without FortiClient interference succeeds.
+
+**Fix:** Add a FortiClient EDR exclusion for `powershell.exe` WinRM/WSMan operations on the DC, or run all WinRM management operations from the DC that does not have the blocking policy.
+
+---
+
 ## Key Learnings
 
 1. **HAADJ fails silently when the device doesn't exist in Entra.** The error `error_missing_device` is definitive — check AAD Connect sync scope before anything else.
@@ -194,6 +448,14 @@ foreach ($m in $machines) {
 5. **Rename-Computer + HAADJ works in a single reboot.** No need for two separate operations. The `objectGUID` — Entra's device anchor — is unchanged by a rename, so the device identity is preserved.
 
 6. **WinRM requires three GPO settings**, not one: firewall inbound rule (TCP 5985/5986, Domain profile only) + WinRM service set to Automatic + "Allow remote server management" Administrative Template (IPv4 filter: `*`).
+
+7. **GPMC "Group Policy Update" and WMI use different firewall rules.** WMI (port 135) being open does not mean GPMC remote GPO push will work. Remote Scheduled Tasks Management rules must also be enabled. Use `Invoke-GPUpdate` via PowerShell as a reliable alternative.
+
+8. **FortiGate inter-site policies are unidirectional.** A policy allowing branch → HQ does not permit HQ → branch. For WinRM-based remote management across sites, a dedicated policy must exist on the HQ firewall for the outbound direction toward each branch VPN tunnel. Scope it to specific DC source IPs and TCP 5985/5986 only.
+
+9. **Always run a pre-check script before the rollout script.** Verify DNS match, domain joined status, port 5985, and WinRM reachability for every machine in the wave. Fixing connectivity issues after the rollout script starts causes partial waves and requires manual recovery.
+
+10. **Use WMI (not DNS) to resolve device names from IPs.** DNS records can be stale. `(Get-WmiObject -ComputerName <ip> -Class Win32_ComputerSystem).Name` queries the OS directly and always returns the current hostname.
 
 ---
 
